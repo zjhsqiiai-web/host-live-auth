@@ -103,7 +103,7 @@ STATUS_OVERRIDE_ACTIVE = True
 
 # 2. Extract configuration constants
 PREFIX = "^"
-MAIN_OWNER = 1547324617507479636
+MAIN_OWNER = 1542849467533758478
 AUTHORIZED_USERS = []
 # ⚡ FAST BOOT TOGGLE: 
 # Set to TRUE for instant local testing (1s delay).
