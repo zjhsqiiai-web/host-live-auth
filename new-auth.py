@@ -1,4 +1,5 @@
 import discord
+import imageio_ffmpeg
 import itertools
 import uuid
 import asyncio
@@ -12,6 +13,38 @@ import av
 import math
 import aiohttp
 import textwrap
+import av
+import logging
+
+# 🤫 THE SILENCER: Kill all background INFO spam to save RAM and CPU
+logging.getLogger('discord').setLevel(logging.ERROR)
+logging.getLogger('discord.voice_state').setLevel(logging.ERROR)
+logging.getLogger('discord.player').setLevel(logging.ERROR)
+logging.getLogger('werkzeug').setLevel(logging.ERROR) # Mutes the Flask web server warnings
+import discord.opus
+from pathlib import Path
+
+def _load_bundled_opus():
+    if discord.opus.is_loaded():
+        return
+    av_dir = Path(av.__file__).resolve().parent
+    search_roots = [av_dir, av_dir.parent, av_dir.parent / "av.libs"]
+    patterns = ["libopus*.so*", "libopus*.dylib*", "opus*.dll"]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for pattern in patterns:
+            for path in root.rglob(pattern):
+                try:
+                    discord.opus.load_opus(str(path))
+                    if discord.opus.is_loaded():
+                        print(f"✅ [opus] Loaded bundled libopus: {path.name}")
+                        return
+                except Exception as e:
+                    print(f"⚠️ [opus] Failed to load {path}: {e}")
+    print("❌ [opus] No bundled libopus found in PyAV — voice will fail")
+
+_load_bundled_opus()
 import json
 try:
     import orjson
@@ -100,10 +133,13 @@ SGCNC_TARGETS = {}
 GLOBAL_GCNC_ALL_TASKS = {}
 # 🟢 STATUS OVERRIDE TOGGLE (Set to False to let custom stream/presence commands take over)
 STATUS_OVERRIDE_ACTIVE = True
+# 🛑 BLACKLIST REGISTRY (Silently drops packets from these users)
+BLACKLISTED_USERS = set()
+GLOBAL_BLACKLIST_MODE = False
 
 # 2. Extract configuration constants
 PREFIX = "^"
-MAIN_OWNER = 1542849467533758478
+MAIN_OWNER = 1578858538455924879
 AUTHORIZED_USERS = []
 # ⚡ FAST BOOT TOGGLE: 
 # Set to TRUE for instant local testing (1s delay).
@@ -178,21 +214,72 @@ class ForbidToken(discord.Client):
         self.loop.create_task(self.ram_cleaner_loop())
         # 🔥 IMMORTAL PRESENCE: Starts safely once the event loop is running
         self.loop.create_task(self.immortal_presence_loop())
+            
+    async def get_rpc_image(self, app_id: str, image_url: str) -> str:
+        """Converts any GIF/Avatar URL into a valid Discord mp:external asset key."""
+        if image_url.startswith("mp:"):
+            return image_url
+        try:
+            url = f"https://discord.com/api/v10/applications/{app_id}/external-assets"
+            headers = {
+                "Authorization": str(self.http.token),
+                "Content-Type": "application/json"
+            }
+            async with self.raw_session.post(url, json={"urls": [image_url]}, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data and isinstance(data, list) and "external_asset_path" in data[0]:
+                        return f"mp:{data[0]['external_asset_path']}"
+        except Exception:
+            pass
+        return ""
+
+    def stop_rgb_task(self):
+        # Cleanly stops any active RGB background loop so it never clashes
+        self.rgb_stream_active = False
+        task = getattr(self, '_rgb_task', None)
+        if task and not task.done():
+            task.cancel()
+        self._rgb_task = None
 
     async def immortal_presence_loop(self):
         await self.wait_until_ready()
+        
+        # 🧠 STATE MEMORY: Prevents spamming the API with duplicate updates
+        self._last_presence_type = None 
+        import random as _stealth_rng
+        
         while not self.is_closed():
             try:
-                # 🟢 Only override with default status if a custom stream is NOT active
-                if not getattr(self, 'custom_stream_active', False):
-                    await self.change_presence(
-                        status=discord.Status.online,
-                        afk=False,
-                        activity=discord.Streaming(name="FORB1D NETWORK // ONLINE", url="https://www.twitch.tv/forb1d")
-                    )
+                # 🛑 If Swarm is locked, ensure status is dead and sleep
+                if globals().get("SWARM_LOCKED"):
+                    if self._last_presence_type != "cleared":
+                        try:
+                            await self.change_presence(activity=None, status=discord.Status.online)
+                            self._last_presence_type = "cleared"
+                        except Exception: pass
+                    await asyncio.sleep(120)
+                    continue
+                    
+                # ... (rest of your loop stays the same)
+                    
+                is_locked = getattr(self, 'custom_stream_active', False) or getattr(self, 'rgb_stream_active', False)
+                
+                if not is_locked:
+                    if self._last_presence_type != "streaming":
+                        await self.change_presence(
+                            status=discord.Status.online,
+                            afk=False,
+                            activity=discord.Streaming(name="FORB1D NETWORK // ONLINE", url="https://www.twitch.tv/forb1d")
+                        )
+                        self._last_presence_type = "streaming" # Save state so we don't spam Discord!
+                        
             except Exception:
                 pass
-            await asyncio.sleep(45)  # Refreshes faster to lock the socket session
+                
+            # 🕵️ HUMAN JITTER: Sleeps for a random time between 3 to 6 minutes instead of a robotic 45 seconds
+            human_delay = _stealth_rng.uniform(180.0, 360.0)
+            await asyncio.sleep(human_delay)
 
     # 🛑 ADD THIS RIGHT UNDER ON_READY
     async def on_disconnect(self):
@@ -208,7 +295,18 @@ class ForbidToken(discord.Client):
         if message.author == self.user:
             return
 
-        
+        # 2. Extract the command FIRST so the Ghost Gate knows what it is reading
+        command = ""
+        if message.content.startswith(PREFIX):
+            command = message.content.split()[0][len(PREFIX):].lower()
+
+        # 🛑 THE ABSOLUTE GHOST GATE 🛑
+        # (This MUST go before GCNC, Spam, Slide, and Auto-React!)
+        if globals().get("SWARM_LOCKED"):
+            if command in ["unlock", "lock"] and message.author.id == MAIN_OWNER:
+                pass # Let the Master wake/sleep the swarm!
+            else:
+                return # 💀 KILL SWITCH: Drops EVERYTHING else. Total Swarm silence.
 
         # =========================================================
         # ⚡ ATOMIC SMART GCNC MIRROR ENGINE (ZERO LAG / NO LOOPS) ⚡
@@ -397,6 +495,11 @@ class ForbidToken(discord.Client):
 
         # 2. SECURITY WALL & SWARM ROAST ENGINE FOR UNAUTHORIZED USERS
         if message.author.id != MAIN_OWNER and message.author.id not in AUTHORIZED_USERS:
+            
+            # 🛑 SILENT REJECT: Checks the globals safely. If ON, drops the packet instantly.
+            if globals().get("GLOBAL_BLACKLIST_MODE", False) or message.author.id in globals().get("BLACKLISTED_USERS", set()):
+                return # Zero CPU wasted. No roasts.
+
             async def swarm_roast():
                 try:
                     # Zipper stagger so all active bots roast cleanly without hitting rate limits
@@ -482,6 +585,1254 @@ class ForbidToken(discord.Client):
                     await msg.delete()
                 except:
                     pass
+
+        elif command == "song":
+            import time as _st
+
+            if not hasattr(self, '_voice_lock'):
+                self._voice_lock = asyncio.Lock()
+
+            if len(parts) < 2:
+                return await message.channel.send(
+                    f"❌ **{self.user.name}** Usage:\n"
+                    f"> `^song <query>`\n"
+                    f"> `^song @user <query>`\n"
+                    f"> `^song <channel_id or #channel> <query>`"
+                )
+
+            # ============================================================
+            # 1. PARSE TARGET + QUERY
+            # ============================================================
+            target_user = None
+            target_channel = None
+            query_parts = list(parts[1:])
+
+            if message.mentions:
+                target_user = message.mentions[0]
+                m = {f"<@{target_user.id}>", f"<@!{target_user.id}>"}
+                query_parts = [p for p in parts[1:] if p not in m]
+            elif parts[1].startswith('<#') and parts[1].endswith('>'):
+                inner = parts[1][2:-1]
+                if inner.isdigit():
+                    target_channel = self.get_channel(int(inner))
+                query_parts = parts[2:]
+            elif parts[1].isdigit() and len(parts[1]) >= 17:
+                target_channel = self.get_channel(int(parts[1]))
+                query_parts = parts[2:]
+            else:
+                target_user = message.author
+
+            query = " ".join(query_parts).strip()
+            if not query:
+                return await message.channel.send(f"❌ **FORB1D** // No song query provided.")
+
+            # ============================================================
+            # 2. RESOLVE TARGET CHANNEL ID
+            # ============================================================
+            sync_target_ch = None
+            if target_channel:
+                sync_target_ch = target_channel.id
+            elif target_user:
+                for guild in self.guilds:
+                    m = guild.get_member(target_user.id)
+                    if m and m.voice and m.voice.channel:
+                        sync_target_ch = m.voice.channel.id
+                        break
+                if sync_target_ch is None and isinstance(message.channel, discord.GroupChannel):
+                    if target_user in message.channel.recipients:
+                        sync_target_ch = message.channel.id
+
+            # ============================================================
+            # 3. SHARED STATE (created once per process)
+            # ============================================================
+            _G = globals()
+            if '_FORB1D_SYNC' not in _G:
+                _G['_FORB1D_SYNC'] = {
+                    'epoch': 0, 'url': None, 'title': None, 'duration': 0,
+                    'drop_mono': 0.0, 'target_ch': None,
+                    'active': False, 'claim_by': None, 'claim_at': 0.0,
+                    'play_event': None, 'lock': asyncio.Lock(),
+                }
+            SYNC = _G['_FORB1D_SYNC']
+            my_id = self.user.id
+
+            self.loud_active = False
+
+            # ============================================================
+            # 4. CONDUCTOR ELECTION
+            # ============================================================
+            async with SYNC['lock']:
+                now = _st.time()
+                stale = (now - SYNC['claim_at']) > 20.0
+                is_conductor = (
+                    SYNC['claim_by'] is None
+                    or stale
+                    or SYNC['claim_by'] == my_id
+                )
+                if is_conductor:
+                    SYNC['claim_by'] = my_id
+                    SYNC['claim_at'] = now
+
+            # ============================================================
+            # 5. CONDUCTOR: EXTRACT ONCE + PUBLISH SHARED STATE
+            # ============================================================
+            if is_conductor:
+                msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query}`...")
+                try:
+                    import yt_dlp
+                    YTDL_OPTIONS = {
+                        'format': 'bestaudio/best',
+                        'noplaylist': True,
+                        'default_search': 'scsearch',
+                        'quiet': True,
+                        'no_warnings': True,
+                    }
+
+                    def _extract():
+                        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+                            return ydl.extract_info(query, download=False)
+
+                    info = await asyncio.to_thread(_extract)
+                    if 'entries' in info:
+                        if not info['entries']:
+                            raise Exception("no results")
+                        info = info['entries'][0]
+
+                    audio_url = info['url']
+                    title = info.get('title', 'Unknown')
+                    duration = info.get('duration', 0) or 0
+
+                    DROP_LEAD = 12.0
+                    new_epoch = SYNC['epoch'] + 1
+                    new_event = asyncio.Event()
+                    drop_mono = _st.monotonic() + DROP_LEAD
+
+                    async with SYNC['lock']:
+                        SYNC['epoch'] = new_epoch
+                        SYNC['url'] = audio_url
+                        SYNC['title'] = title
+                        SYNC['duration'] = duration
+                        SYNC['drop_mono'] = drop_mono
+                        SYNC['target_ch'] = sync_target_ch
+                        SYNC['active'] = True
+                        SYNC['claim_by'] = None
+                        SYNC['play_event'] = new_event
+
+                    async def _dropsetter(ep, ev, dp):
+                        while True:
+                            r = dp - _st.monotonic()
+                            if r <= 0:
+                                break
+                            if r > 0.05:
+                                await asyncio.sleep(r - 0.02)
+                            elif r > 0.003:
+                                await asyncio.sleep(0.001)
+                            else:
+                                await asyncio.sleep(0)
+                        if SYNC['epoch'] == ep and SYNC['active']:
+                            ev.set()
+
+                    asyncio.create_task(_dropsetter(new_epoch, new_event, drop_mono))
+
+                    mins, secs = divmod(int(duration), 60)
+                    await msg.edit(content=(
+                        f"⚡ **FORB1D // SYNC DROP ARMED**\n"
+                        f"> 🎶 **Track:** `{title}`\n"
+                        f"> ⏱️ `{mins}:{secs:02d}`\n"
+                        f"> 🎯 **Drop in {DROP_LEAD:.0f}s** — all bots fire simultaneously\n"
+                        f"> 🎚️ `BASS BOOST + DISTORTION MASTER`"
+                    ))
+                except Exception as e:
+                    async with SYNC['lock']:
+                        SYNC['claim_by'] = None
+                        SYNC['claim_at'] = 0.0
+                    await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{e}`")
+                    return
+
+            # ============================================================
+            # 6. NON-CONDUCTOR: WAIT FOR SHARED STATE
+            # ============================================================
+            else:
+                start_ep = SYNC['epoch']
+                deadline = _st.monotonic() + 25.0
+                while _st.monotonic() < deadline:
+                    if (SYNC['active'] and SYNC['epoch'] > start_ep
+                            and SYNC['url'] and SYNC['play_event']):
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    return
+
+            # ============================================================
+            # 7. ALL BOTS: READ SHARED STATE
+            # ============================================================
+            audio_url = SYNC['url']
+            drop_mono = SYNC['drop_mono']
+            my_epoch = SYNC['epoch']
+            play_event = SYNC['play_event']
+            tgt_ch = SYNC['target_ch']
+
+            if drop_mono - _st.monotonic() < 0.5:
+                return
+
+            # ============================================================
+            # 8. RESOLVE VC FOR THIS BOT
+            # ============================================================
+            vc = None
+            if tgt_ch is not None:
+                ch = self.get_channel(int(tgt_ch))
+                if ch and isinstance(ch, (discord.VoiceChannel, discord.GroupChannel)):
+                    for existing in list(self.voice_clients):
+                        if existing.channel == ch and existing.is_connected():
+                            vc = existing
+                            break
+                    if not vc:
+                        # Tighter stagger (0-1.6s) so all bots join before drop
+                        jitter = (my_id % 20) * 0.08
+                        await asyncio.sleep(jitter)
+                        for attempt in range(3):
+                            try:
+                                if isinstance(ch, discord.GroupChannel):
+                                    vc = await asyncio.wait_for(ch.connect(), timeout=40.0)
+                                else:
+                                    vc = await asyncio.wait_for(
+                                        ch.connect(self_mute=False, self_deaf=True),
+                                        timeout=40.0,
+                                    )
+                                await asyncio.sleep(0.8)
+                                if vc and vc.is_connected():
+                                    break
+                                vc = None
+                            except Exception:
+                                vc = None
+                                if attempt < 2:
+                                    await asyncio.sleep(2.0 * (attempt + 1))
+            else:
+                for existing in list(self.voice_clients):
+                    if existing.is_connected():
+                        vc = existing
+                        break
+
+            if not vc or not vc.is_connected():
+                return
+
+            # ============================================================
+            # 9. NO LATENCY COMPENSATION — same-container bots sync naturally
+            # ============================================================
+            pre_fire_offset = 0.0
+
+            # ============================================================
+            # 10. BASS BOOST + DISTORTION MASTER FILTER
+            # ============================================================
+            LOUD_FILTER = (
+                "-af "
+                "acompressor=threshold=-28dB:ratio=18:attack=1:release=20:makeup=22,"
+                "equalizer=f=50:width_type=o:width=1:g=15,"
+                "equalizer=f=100:width_type=o:width=1.5:g=12,"
+                "equalizer=f=400:width_type=o:width=2:g=-5,"
+                "equalizer=f=2500:width_type=o:width=2:g=8,"
+                "equalizer=f=8000:width_type=o:width=2:g=5,"
+                "asoftclip=type=hard:oversample=4,"
+                "aresample=48000"
+            )
+            before_opts = (
+                "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+                "-fflags +nobuffer+flush_packets -flags low_delay "
+                "-probesize 32 -analyzeduration 0"
+            )
+
+            import imageio_ffmpeg
+
+            def _make_src():
+                return discord.FFmpegOpusAudio(
+                    audio_url,
+                    executable=imageio_ffmpeg.get_ffmpeg_exe(),
+                    bitrate=320,
+                    before_options=before_opts,
+                    options=LOUD_FILTER,
+                )
+
+            # ============================================================
+            # 11. PRE-WARM FFmpeg 1s BEFORE DROP
+            # ============================================================
+            target_prewarm = drop_mono - 1.0
+            while True:
+                r = target_prewarm - _st.monotonic()
+                if r <= 0:
+                    break
+                if r > 0.05:
+                    await asyncio.sleep(r - 0.02)
+                elif r > 0.003:
+                    await asyncio.sleep(0.001)
+                else:
+                    await asyncio.sleep(0)
+
+            preloaded = None
+            for _attempt in range(2):
+                try:
+                    preloaded = await asyncio.to_thread(_make_src)
+                    break
+                except Exception:
+                    await asyncio.sleep(0.2)
+
+            if preloaded is None:
+                return
+
+            self.song_active = True
+
+            # ============================================================
+            # 12. FIRE AT EXACT DROP TIME
+            # ============================================================
+            try:
+                await asyncio.wait_for(
+                    play_event.wait(),
+                    timeout=max(0.5, drop_mono - _st.monotonic() + 1.5),
+                )
+            except (asyncio.TimeoutError, Exception):
+                pass
+
+            if not getattr(self, 'song_active', False) or SYNC['epoch'] != my_epoch:
+                return
+
+            try:
+                if vc.is_playing():
+                    vc.stop()
+                vc.play(preloaded)
+            except Exception:
+                return
+
+            # ============================================================
+            # 13. INFINITE LOOP — pre-warm next track while current plays
+            # ============================================================
+            try:
+                while (
+                    getattr(self, 'song_active', False)
+                    and SYNC['epoch'] == my_epoch
+                    and vc and vc.is_connected()
+                ):
+                    if not vc.is_playing():
+                        try:
+                            nxt = await asyncio.to_thread(_make_src)
+                            vc.play(nxt)
+                        except Exception:
+                            await asyncio.sleep(2)
+                            continue
+                    await asyncio.sleep(1)
+            except Exception:
+                pass
+
+        
+        elif command == "unsong":
+            # Usage: ^unsong — stop any playback (song OR ) and leave VC
+            self.song_active = False
+            self._active = False
+
+            disconnected = False
+            for vc in list(self.voice_clients):
+                try:
+                    if vc.is_playing():
+                        vc.stop()
+                    if vc.is_connected():
+                        await vc.disconnect()
+                        disconnected = True
+                except Exception:
+                    pass
+
+            if disconnected:
+                await message.channel.send(
+                    f"🛑 **FORB1D // PLAYBACK TERMINATED**\n"
+                    f"💤 Status: `VOICE SOCKET SEVERED`\n"
+                    f"💀 Node: **{self.user.name}**"
+                )
+            else:
+                await message.channel.send(
+                    f"⚠️ **FORB1D** // Not connected to any VC."
+                )
+        
+
+        elif command == "lock":
+            # 🛑 GHOST PROTOCOL: Send the Swarm into deep sleep
+            if message.author.id != MAIN_OWNER: return
+            globals()["SWARM_LOCKED"] = True
+            
+            # ALL 8 BOTS instantly strip their Rich Presence
+            try:
+                await self.change_presence(activity=None, status=discord.Status.online)
+                self._last_presence_type = "cleared"
+            except Exception: pass
+            
+            # LEADER ELECTION: Only the first bot deletes the message and sends the confirmation
+            active_swarm = globals().get("ACTIVE_SWARM", [])
+            if active_swarm and str(self.user.id) == str(active_swarm[0]):
+                await asyncio.sleep(0.8) # Human jitter
+                try: await message.delete()
+                except Exception: pass
+                await message.channel.send("> 🔒 **[SWARM LOCKED]** Ghost Protocol active. All nodes dark and streams killed.", delete_after=4.0)
+            return
+
+        elif command == "unlock":
+            # 🔓 WAKE UP PROTOCOL: Restore Swarm functionality
+            if message.author.id != MAIN_OWNER: return
+            globals()["SWARM_LOCKED"] = False
+            
+            # LEADER ELECTION: Only the first bot deletes the message and sends the confirmation
+            active_swarm = globals().get("ACTIVE_SWARM", [])
+            if active_swarm and str(self.user.id) == str(active_swarm[0]):
+                await asyncio.sleep(0.8) # Human jitter
+                try: await message.delete()
+                except Exception: pass
+                await message.channel.send("> 🔓 **[SWARM UNLOCKED]** Network restored. All nodes active.", delete_after=4.0)
+            return
+
+        elif command == "unplay":
+            # 🛑 GLOBAL EMP: Instantly kills all active Arcade sessions across the swarm
+            if message.author.id != MAIN_OWNER: 
+                return
+                
+            globals()["ARCADE_KILL_SWITCH"] = True
+            
+            try: await message.delete()
+            except Exception: pass
+            
+            override_msg = await message.channel.send("> 🛑 **[SWARM OVERRIDE]** Transmitting EMP kill signal to all Arcade nodes...")
+            await asyncio.sleep(2.0)
+            
+            # Reset the flag so you can use ^play again later
+            globals()["ARCADE_KILL_SWITCH"] = False
+            
+            try: await override_msg.delete()
+            except Exception: pass
+            return
+
+        
+        elif command == "play":
+            # 🛑 LEADER ELECTION
+            active_swarm = globals().get("ACTIVE_SWARM", [])
+            if active_swarm and str(self.user.id) != str(active_swarm[0]):
+                return
+            
+            import random as _arcade_rng_play 
+            import discord as _arcade_discord
+            
+            # Reset the kill switch on fresh boot
+            globals()["ARCADE_KILL_SWITCH"] = False
+            
+            # --- 🛡️ FAULT-TOLERANT UI MANAGERS ---
+            async def safe_edit(msg, content):
+                try: await msg.edit(content=content)
+                except Exception: pass
+
+            async def enforce_reaction_layout(msg, expected_emojis):
+                for attempt in range(3):
+                    if globals().get("ARCADE_KILL_SWITCH"): return
+                    try: fresh_msg = await msg.channel.fetch_message(msg.id)
+                    except Exception: fresh_msg = msg
+                        
+                    current_emojis = [str(r.emoji) for r in fresh_msg.reactions]
+                    if current_emojis == expected_emojis: return 
+                        
+                    match_idx = 0
+                    while match_idx < min(len(current_emojis), len(expected_emojis)):
+                        if current_emojis[match_idx] != expected_emojis[match_idx]: break
+                        match_idx += 1
+                        
+                    if match_idx < len(current_emojis):
+                        for bad_emoji in current_emojis[match_idx:]:
+                            try:
+                                await fresh_msg.clear_reaction(bad_emoji)
+                                await asyncio.sleep(0.3)
+                            except _arcade_discord.Forbidden:
+                                try: await fresh_msg.remove_reaction(bad_emoji, self.user)
+                                except Exception: pass
+                                await asyncio.sleep(0.3)
+                            except Exception: pass
+                                
+                    for e in expected_emojis[match_idx:]:
+                        retry = 0
+                        while retry < 4:
+                            if globals().get("ARCADE_KILL_SWITCH"): return
+                            try:
+                                await fresh_msg.add_reaction(e)
+                                await asyncio.sleep(0.4) 
+                                break
+                            except _arcade_discord.HTTPException as err:
+                                if getattr(err, 'status', 0) == 429:
+                                    await asyncio.sleep(1.5 + retry) 
+                                    retry += 1
+                                else: break
+                            except Exception: break
+
+            async def remove_reactions_safely(msg, emojis, target_usr):
+                for e in emojis:
+                    try:
+                        await msg.remove_reaction(e, target_usr)
+                        await asyncio.sleep(0.25)
+                    except Exception: pass
+
+            async def flush_stale_events(msg, emojis):
+                def chk(p): return p.message_id == msg.id and p.emoji and str(p.emoji.name) in emojis
+                for event_type in ['raw_reaction_add', 'raw_reaction_remove']:
+                    while True:
+                        try: await asyncio.wait_for(self.wait_for(event_type, check=chk), timeout=0.05)
+                        except asyncio.TimeoutError: break
+
+            menu_panel = (
+                f"> 👑 **FORB1D🔥 // SUPREME ARCADE ENGINE**\n"
+                f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"> 🐍 **[1]** `NEURAL WORM` (Snake)\n"
+                f"> 🏍️ **[2]** `TRON CYCLE` (Survival)\n"
+                f"> ☄️ **[3]** `METEOR DODGE` (Reaction)\n"
+                f"> 🧮 **[4]** `MATH BLASTER` (IQ Test)\n"
+                f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"> 💡 *Tip: Anyone can tap to boot!*"
+            )
+            
+            try: panel = await message.channel.send(menu_panel)
+            except Exception: return 
+                
+            menu_controls = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '❌']
+            
+            arcade_active = True
+            
+            # ♾️ THE CONTINUOUS DASHBOARD LOOP
+            while arcade_active:
+                if globals().get("ARCADE_KILL_SWITCH"): break
+                
+                await safe_edit(panel, menu_panel)
+                await enforce_reaction_layout(panel, menu_controls)
+                
+                if globals().get("ARCADE_KILL_SWITCH"): break
+                    
+                def check_menu(payload):
+                    if not payload.emoji or not payload.emoji.name: return False
+                    return payload.message_id == panel.id and payload.user_id != self.user.id and str(payload.emoji.name) in menu_controls
+                    
+                try:
+                    m_add = asyncio.create_task(self.wait_for('raw_reaction_add', check=check_menu))
+                    m_rem = asyncio.create_task(self.wait_for('raw_reaction_remove', check=check_menu))
+                    
+                    # Kill Switch Monitor Loop
+                    done = None
+                    while not globals().get("ARCADE_KILL_SWITCH"):
+                        done_chk, pending = await asyncio.wait([m_add, m_rem], timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                        if done_chk:
+                            done = done_chk
+                            break
+                            
+                    for t in [m_add, m_rem]: t.cancel()
+                    await asyncio.gather(m_add, m_rem, return_exceptions=True) 
+                    
+                    if globals().get("ARCADE_KILL_SWITCH"):
+                        arcade_active = False
+                        break
+                    
+                    if not done:
+                        arcade_active = False
+                        asyncio.create_task(remove_reactions_safely(panel, menu_controls, self.user))
+                        await safe_edit(panel, "> 💤 **Arcade Timeout. System sleeping.**")
+                        break
+                        
+                    payload = done.pop().result()
+                    choice = str(payload.emoji.name)
+                    
+                except Exception:
+                    arcade_active = False
+                    await safe_edit(panel, "> 🛑 **Arcade Error.**")
+                    break
+
+                # 🛡️ THE SECURITY WALL
+                if choice == '❌':
+                    if payload.user_id != MAIN_OWNER:
+                        warning = (
+                            f"> 🛑 **ACCESS DENIED**\n"
+                            f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"> ⚠️ Only the Supreme Owner (`FORB1D🔥`) can shut down the engine.\n"
+                            f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"> *Redirecting to dashboard in 3 seconds...*"
+                        )
+                        await safe_edit(panel, warning)
+                        await asyncio.sleep(3.0)
+                        reactor_obj = _arcade_discord.Object(id=payload.user_id)
+                        try: await panel.remove_reaction('❌', reactor_obj)
+                        except Exception: pass
+                        continue 
+                    else:
+                        arcade_active = False
+                        await safe_edit(panel, "> 🛑 **Supreme Engine Terminated.**")
+                        asyncio.create_task(remove_reactions_safely(panel, menu_controls, self.user))
+                        break 
+
+                for c in menu_controls:
+                    try: await panel.remove_reaction(c, self.user)
+                    except Exception: pass
+
+                board_size = 7
+
+                # --- 2. GAME LOGIC ---
+                if choice == '4️⃣':
+                    game_state = {"score": 0, "alive": True, "reason": "UNKNOWN", "last_player": "Nobody"}
+                    
+                    diff_menu = (
+                        f"> 🧮 **MATH BLASTER // DIFFICULTY**\n"
+                        f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"> 🟢 **[1]** `EASY` (+ / - | 15s Timer)\n"
+                        f"> 🟡 **[2]** `MEDIUM` ( * | 10s Timer)\n"
+                        f"> 🔴 **[3]** `HARD` (3 Terms | 6s Timer)\n"
+                        f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"> 💡 *Tap ⬅️ to return to dashboard.*"
+                    )
+                    await safe_edit(panel, diff_menu)
+                    
+                    diff_emojis = ['1️⃣', '2️⃣', '3️⃣', '⬅️']
+                    await enforce_reaction_layout(panel, diff_emojis)
+                    
+                    def check_diff(payload):
+                        if not payload.emoji or not payload.emoji.name: return False
+                        return payload.message_id == panel.id and payload.user_id != self.user.id and str(payload.emoji.name) in diff_emojis
+                        
+                    try:
+                        d_add = asyncio.create_task(self.wait_for('raw_reaction_add', check=check_diff))
+                        
+                        done_d = None
+                        while not globals().get("ARCADE_KILL_SWITCH"):
+                            done_chk, pending_d = await asyncio.wait([d_add], timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                            if done_chk:
+                                done_d = done_chk
+                                break
+                        
+                        d_add.cancel()
+                        await asyncio.gather(d_add, return_exceptions=True)
+                        
+                        if globals().get("ARCADE_KILL_SWITCH"):
+                            game_state["alive"] = False
+                            break
+                        
+                        if not done_d:
+                            diff_choice = None
+                        else:
+                            diff_choice = str(done_d.pop().result().emoji.name)
+                    except Exception:
+                        diff_choice = None
+                        
+                    asyncio.create_task(remove_reactions_safely(panel, diff_emojis, self.user))
+                        
+                    if not diff_choice or diff_choice == '⬅️': 
+                        continue 
+                        
+                    diff_mode, time_limit = ("EASY", 15.0) if diff_choice == '1️⃣' else ("MEDIUM", 10.0) if diff_choice == '2️⃣' else ("HARD", 6.0)
+
+                    math_emojis = ['1️⃣', '2️⃣', '3️⃣', '4️⃣']
+                    await enforce_reaction_layout(panel, math_emojis)
+                    
+                    async def run_math_game():
+                        while game_state["alive"]:
+                            if globals().get("ARCADE_KILL_SWITCH"):
+                                game_state["alive"], game_state["reason"] = False, "SWARM OVERRIDE"
+                                break
+                                
+                            level = (game_state["score"] // 5) + 1
+                            if diff_mode == "EASY":
+                                a, b = _arcade_rng_play.randint(1, 20), _arcade_rng_play.randint(1, 20)
+                                op = _arcade_rng_play.choice(['+', '-'])
+                                correct, eq_str = (a + b, f"{a} {op} {b}") if op == '+' else (a - b, f"{a} {op} {b}")
+                            elif diff_mode == "MEDIUM":
+                                a, b = _arcade_rng_play.randint(3, 12), _arcade_rng_play.randint(3, 12)
+                                correct, eq_str = a * b, f"{a} * {b}"
+                            else:
+                                a, b, c = _arcade_rng_play.randint(10, 50), _arcade_rng_play.randint(5, 20), _arcade_rng_play.randint(2, 10)
+                                correct, eq_str = a + b - c, f"{a} + {b} - {c}"
+
+                            options = [correct]
+                            while len(options) < 4:
+                                fake = correct + _arcade_rng_play.randint(-10, 10)
+                                if fake not in options: options.append(fake)
+                            _arcade_rng_play.shuffle(options)
+                            correct_emoji = math_emojis[options.index(correct)]
+                            
+                            await flush_stale_events(panel, math_emojis)
+                            time_left, answered = time_limit, False
+
+                            def check_math(payload):
+                                if not payload.emoji or not payload.emoji.name: return False
+                                return payload.message_id == panel.id and payload.user_id != self.user.id and str(payload.emoji.name) in math_emojis
+
+                            while time_left > 0 and game_state["alive"]:
+                                if globals().get("ARCADE_KILL_SWITCH"):
+                                    game_state["alive"], game_state["reason"] = False, "SWARM OVERRIDE"
+                                    break
+                                    
+                                ratio = max(0.0, time_left / time_limit)
+                                filled = int(ratio * 10)
+                                bar = "█" * filled + "░" * (10 - filled)
+                                
+                                math_display = (
+                                    f"> 🧮 **MATH BLASTER // {diff_mode}**\n"
+                                    f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"> 🏆 Score: `{game_state['score']}`\n"
+                                    f"> ❓ Solve: **{eq_str} = ?**\n"
+                                    f"> 1️⃣ `{options[0]}`  |  2️⃣ `{options[1]}`\n"
+                                    f"> 3️⃣ `{options[2]}`  |  4️⃣ `{options[3]}`\n"
+                                    f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"> ⏳ `[{bar}] {int(time_left)}s`"
+                                )
+                                
+                                try: await panel.edit(content=math_display)
+                                except _arcade_discord.NotFound: game_state["alive"], game_state["reason"] = False, "MESSAGE DELETED"; break
+                                except _arcade_discord.HTTPException as e:
+                                    if getattr(e, 'status', 0) == 429: await asyncio.sleep(1.0)
+                                    else: game_state["alive"], game_state["reason"] = False, "DISCORD API ERROR"; break
+                                except Exception: pass
+                                    
+                                wait_time = min(1.0, time_left)
+                                m_add = asyncio.create_task(self.wait_for('raw_reaction_add', check=check_math))
+                                m_rem = asyncio.create_task(self.wait_for('raw_reaction_remove', check=check_math))
+                                done_m, pending_m = await asyncio.wait([m_add, m_rem], timeout=wait_time, return_when=asyncio.FIRST_COMPLETED)
+                                
+                                for t in pending_m: t.cancel()
+                                await asyncio.gather(*pending_m, return_exceptions=True)
+                                
+                                if done_m:
+                                    completed_task = done_m.pop()
+                                    payload = completed_task.result()
+                                    ans_emoji = str(payload.emoji.name)
+                                    
+                                    if ans_emoji == correct_emoji:
+                                        game_state["score"] += 1
+                                        game_state["last_player"] = f"<@{payload.user_id}>"
+                                        answered = True
+                                    else:
+                                        if completed_task == m_rem: continue
+                                        else: game_state["alive"], game_state["reason"] = False, "INCORRECT ANSWER"
+                                            
+                                    if answered or not game_state["alive"]: break
+                                else:
+                                    time_left -= wait_time
+                                    
+                            if not answered and time_left <= 0 and game_state["alive"]:
+                                game_state["alive"], game_state["reason"] = False, "TIME OUT"
+
+                    try: await run_math_game()
+                    finally:
+                        asyncio.create_task(remove_reactions_safely(panel, math_emojis, self.user))
+                        
+                        math_over = (
+                            f"> 👑 **FORB1D🔥 // MATH TERMINATED**\n"
+                            f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"> 🏆 Score : `{game_state['score']}`\n"
+                            f"> 👤 Player: {game_state['last_player']}\n"
+                            f"> 🩸 Cause : `{game_state['reason']}`\n"
+                            f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"> *Rebooting dashboard...*"
+                        )
+                        await safe_edit(panel, math_over)
+                        if not globals().get("ARCADE_KILL_SWITCH"):
+                            await asyncio.sleep(4.0) 
+
+                # --- GRID GAMES (1, 2, 3) ---
+                elif choice in ['1️⃣', '2️⃣', '3️⃣']:
+                    controls = ['⬅️', '⬆️', '⬇️', '➡️']
+                    await enforce_reaction_layout(panel, controls)
+
+                    if choice == '1️⃣':
+                        snake = [(3, 3)]
+                        direction = (0, -1) 
+                        def spawn_food():
+                            free = [(x, y) for x in range(board_size) for y in range(board_size) if (x, y) not in snake]
+                            return _arcade_rng_play.choice(free) if free else None
+                                
+                        food = spawn_food()
+                        game_state = {"score": 0, "alive": True, "reason": "UNKNOWN", "last_player": "Nobody"}
+
+                        def render_snake():
+                            grid = "\n".join("".join("🟩" if (x, y) == snake[0] else "🔲" if (x, y) in snake else "🍎" if (x, y) == food else "⬛" for x in range(board_size)) for y in range(board_size))
+                            return f"> 🐍 **NEURAL WORM** | Score: `{game_state['score']}`\n{grid}"
+
+                        async def run_game():
+                            nonlocal food, direction
+                            while game_state["alive"]:
+                                if globals().get("ARCADE_KILL_SWITCH"):
+                                    game_state["alive"], game_state["reason"] = False, "SWARM OVERRIDE"
+                                    break
+                                    
+                                hx, hy = snake[0]
+                                new_head = (hx + direction[0], hy + direction[1])
+                                if not (0 <= new_head[0] < board_size and 0 <= new_head[1] < board_size):
+                                    game_state["alive"], game_state["reason"] = False, "CRASHED INTO WALL"
+                                    break
+                                if new_head in snake:
+                                    game_state["alive"], game_state["reason"] = False, "ATE OWN TAIL"
+                                    break
+                                    
+                                snake.insert(0, new_head)
+                                if new_head == food:
+                                    game_state["score"] += 1
+                                    food = spawn_food()
+                                    if not food: 
+                                        game_state["alive"], game_state["reason"] = False, "BOARD CLEARED (WIN)"
+                                        break
+                                else: snake.pop()
+                                    
+                                try: await panel.edit(content=render_snake())
+                                except _arcade_discord.NotFound: game_state["alive"], game_state["reason"] = False, "MESSAGE DELETED"; break
+                                except _arcade_discord.HTTPException as e:
+                                    if getattr(e, 'status', 0) == 429: await asyncio.sleep(1.0)
+                                    else: game_state["alive"], game_state["reason"] = False, "DISCORD API ERROR"; break
+                                except Exception: pass
+                                await asyncio.sleep(1.2) 
+                        game_task = asyncio.create_task(run_game())
+
+                    elif choice == '2️⃣':
+                        bike, trail, direction = (3, 3), set(), (0, -1)
+                        game_state = {"score": 0, "alive": True, "reason": "UNKNOWN", "last_player": "Nobody"}
+                        
+                        def render_tron():
+                            grid = "\n".join("".join("🟦" if (x, y) == bike else "💠" if (x, y) in trail else "⬛" for x in range(board_size)) for y in range(board_size))
+                            return f"> 🏍️ **TRON SURVIVAL** | Score: `{game_state['score']}`\n{grid}"
+
+                        async def run_game():
+                            nonlocal bike, direction
+                            while game_state["alive"]:
+                                if globals().get("ARCADE_KILL_SWITCH"):
+                                    game_state["alive"], game_state["reason"] = False, "SWARM OVERRIDE"
+                                    break
+                                    
+                                trail.add(bike) 
+                                bike = (bike[0] + direction[0], bike[1] + direction[1])
+                                if not (0 <= bike[0] < board_size and 0 <= bike[1] < board_size):
+                                    game_state["alive"], game_state["reason"] = False, "CRASHED INTO WALL"
+                                    break
+                                if bike in trail:
+                                    game_state["alive"], game_state["reason"] = False, "HIT A TRAIL"
+                                    break
+                                    
+                                game_state["score"] += 1
+                                try: await panel.edit(content=render_tron())
+                                except _arcade_discord.NotFound: game_state["alive"], game_state["reason"] = False, "MESSAGE DELETED"; break
+                                except _arcade_discord.HTTPException as e:
+                                    if getattr(e, 'status', 0) == 429: await asyncio.sleep(1.0)
+                                    else: game_state["alive"], game_state["reason"] = False, "DISCORD API ERROR"; break
+                                except Exception: pass
+                                await asyncio.sleep(1.0) 
+                        game_task = asyncio.create_task(run_game())
+
+                    elif choice == '3️⃣':
+                        px, py, meteors = 3, board_size - 1, []
+                        game_state = {"score": 0, "alive": True, "reason": "UNKNOWN", "last_player": "Nobody"}
+                        
+                        def render_dodge():
+                            grid = "\n".join("".join("🚀" if x == px and y == py else "☄️" if (x, y) in meteors else "⬛" for x in range(board_size)) for y in range(board_size))
+                            return f"> ☄️ **METEOR DODGE** | Score: `{game_state['score']}`\n{grid}"
+
+                        async def run_game():
+                            nonlocal meteors, px
+                            while game_state["alive"]:
+                                if globals().get("ARCADE_KILL_SWITCH"):
+                                    game_state["alive"], game_state["reason"] = False, "SWARM OVERRIDE"
+                                    break
+                                    
+                                meteors = [(mx, my + 1) for mx, my in meteors if my + 1 < board_size]
+                                if (px, py) in meteors:
+                                    game_state["alive"], game_state["reason"] = False, "HIT BY METEOR"
+                                    break
+                                if _arcade_rng_play.random() > 0.4: meteors.append((_arcade_rng_play.randint(0, board_size-1), 0))
+                                    
+                                game_state["score"] += 1
+                                try: await panel.edit(content=render_dodge())
+                                except _arcade_discord.NotFound: game_state["alive"], game_state["reason"] = False, "MESSAGE DELETED"; break
+                                except _arcade_discord.HTTPException as e:
+                                    if getattr(e, 'status', 0) == 429: await asyncio.sleep(1.0)
+                                    else: game_state["alive"], game_state["reason"] = False, "DISCORD API ERROR"; break
+                                except Exception: pass
+                                await asyncio.sleep(1.0)
+                        game_task = asyncio.create_task(run_game())
+
+                    def check_ctrl(payload):
+                        if not payload.emoji or not payload.emoji.name: return False
+                        return payload.message_id == panel.id and payload.user_id != self.user.id and str(payload.emoji.name) in controls
+
+                    while game_state["alive"]:
+                        if globals().get("ARCADE_KILL_SWITCH"):
+                            game_state["alive"] = False
+                            break
+                            
+                        if game_task.done(): 
+                            game_state["alive"] = False
+                            break
+                            
+                        try:
+                            add_task = asyncio.create_task(self.wait_for('raw_reaction_add', check=check_ctrl))
+                            rem_task = asyncio.create_task(self.wait_for('raw_reaction_remove', check=check_ctrl))
+                            
+                            done, pending = await asyncio.wait([add_task, rem_task], timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                            for t in pending: t.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                                
+                            for completed_task in done:
+                                try:
+                                    payload = completed_task.result()
+                                    emoji = str(payload.emoji.name)
+                                    game_state["last_player"] = f"<@{payload.user_id}>"
+                                    
+                                    if choice in ['1️⃣', '2️⃣']:
+                                        if emoji == '⬅️' and direction != (1, 0): direction = (-1, 0)
+                                        elif emoji == '➡️' and direction != (-1, 0): direction = (1, 0)
+                                        elif emoji == '⬆️' and direction != (0, 1): direction = (0, -1)
+                                        elif emoji == '⬇️' and direction != (0, -1): direction = (0, 1)
+                                    elif choice == '3️⃣':
+                                        if emoji == '⬅️' and px > 0: px -= 1
+                                        elif emoji == '➡️' and px < board_size - 1: px += 1
+                                except Exception: pass 
+                        except asyncio.CancelledError:
+                            game_task.cancel()
+                            break
+                        except Exception: pass
+
+                    if not game_task.done(): game_task.cancel()
+                    await asyncio.gather(game_task, return_exceptions=True)
+                    
+                    game_over_panel = (
+                        f"> 👑 **FORB1D🔥 // SIMULATION TERMINATED**\n"
+                        f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"> 🏆 Score : `{game_state['score']}`\n"
+                        f"> 👤 Player: {game_state['last_player']}\n"
+                        f"> 🩸 Cause : `{game_state['reason']}`\n"
+                        f"> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"> *Rebooting dashboard...*"
+                    )
+                    await safe_edit(panel, game_over_panel)
+                    asyncio.create_task(remove_reactions_safely(panel, controls, self.user))
+                    
+                    if not globals().get("ARCADE_KILL_SWITCH"):
+                        await asyncio.sleep(4.0)
+
+            # Cleanup final panel if killed by override
+            if globals().get("ARCADE_KILL_SWITCH"):
+                await safe_edit(panel, "> 🛑 **[SWARM OVERRIDE] Supreme Engine Terminated.**")
+
+     
+        
+                    
+    
+
+        
+                        
+            
+        elif command in ["cms", "custommsgspam"]:
+            # Usage: ^cms <text> <delay>
+            if len(parts) < 3:
+                await asyncio.sleep(self.user.id % 8 * 0.2)
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}cms <exact text> <delay>`")
+
+            try:
+                user_text = " ".join(parts[1:-1]).strip()
+                delay = float(parts[-1])
+                
+                # 🚀 1. HFT PRE-RENDERING: Bake 50 unique invisible signatures
+                _g_random = globals().get('random')
+                invisible_chars = ["\u200B", "\u200C", "\u200D"]
+                invisible_pool = []
+                for _ in range(50):
+                    # Generates a random invisible string (3 to 8 characters long)
+                    suffix = "".join(_g_random.choices(invisible_chars, k=_g_random.randint(3, 8)))
+                    invisible_pool.append(suffix)
+
+                async def cms_loop():
+                    # 2. SWARM GATLING MATH
+                    current_swarm_size = max(1, len(ACTIVE_SWARM))
+                    try:
+                        my_math_id = ACTIVE_SWARM.index(self.user.id)
+                    except ValueError:
+                        my_math_id = 0
+                        
+                    micro_stagger = my_math_id * (delay / current_swarm_size)
+                    await asyncio.sleep(micro_stagger)
+
+                    # 3. PURE C-SPEED HOOKS
+                    _g_json = globals().get('orjson') or globals().get('json')
+                    local_post = self.raw_session.post
+                    target_url = f"https://discord.com/api/v9/channels/{message.channel.id}/messages"
+                    
+                    ultra_headers = globals().get('BROWSER_HEADERS', {"User-Agent": "Mozilla/5.0"}).copy()
+                    ultra_headers["Authorization"] = str(self.http.token)
+                    ultra_headers["Content-Type"] = "application/json"
+
+                    idx = my_math_id % len(invisible_pool)
+
+                    while True:
+                        try:
+                            # 4. 200 IQ INVISIBLE TOGGLE
+                            current_suffix = invisible_pool[idx]
+                            idx = (idx + 1) % len(invisible_pool)
+                            
+                            payload = {"content": f"{user_text}{current_suffix}"}
+                            
+                            raw_packet = _g_json.dumps(payload)
+                            if isinstance(raw_packet, str):
+                                raw_packet = raw_packet.encode('utf-8')
+                                
+                            # 5. RAW SOCKET INJECTION
+                            async with local_post(target_url, data=raw_packet, headers=ultra_headers) as response:
+                                status = response.status
+                                if status == 429:
+                                    body_bytes = await response.read()
+                                    try:
+                                        rate_data = _g_json.loads(body_bytes)
+                                        retry_after = float(rate_data.get("retry_after", 1.0))
+                                    except Exception:
+                                        retry_after = 1.0
+                                    await asyncio.sleep(retry_after + 0.05)
+                                elif 200 <= status < 300:
+                                    # Discard body instantly for max speed
+                                    pass
+                                    
+                            await asyncio.sleep(delay)
+                            
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            await asyncio.sleep(0.5)
+
+                # Spawn the background task
+                task = asyncio.create_task(cms_loop(), name=f"cms_{message.channel.id}")
+                
+                # Append to the global spam registry (so ^unspam instantly kills it too)
+                if message.channel.id not in spam_tasks:
+                    spam_tasks[message.channel.id] = []
+                elif not isinstance(spam_tasks[message.channel.id], list):
+                    spam_tasks[message.channel.id] = [spam_tasks[message.channel.id]]
+                spam_tasks[message.channel.id].append(task)
+                
+                # 6. SWARM CONFIRMATION: All 8 bots reply cleanly
+                stagger = (self.user.id % 8 * 0.4) + random.uniform(0.1, 0.3)
+                await asyncio.sleep(stagger)
+                await message.channel.send(f"✅ FORB1D🔥 **{self.user.name}** CMS Engaged. Delay: `{delay}s` | Text: `{user_text}`")
+            
+            except ValueError:
+                await asyncio.sleep(self.user.id % 8 * 0.2)
+                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a valid number.")
+            except Exception as e:
+                await asyncio.sleep(self.user.id % 8 * 0.2)
+                await message.channel.send(f"❌ **{self.user.name}** Command Error: {e}")
+
+        elif command in ["uncms", "uncustommsgspam"]:
+            killed = False
+            for task in asyncio.all_tasks():
+                if task.get_name() == f"cms_{message.channel.id}":
+                    task.cancel()
+                    killed = True
+            
+            # SWARM CONFIRMATION: All 8 bots reply cleanly
+            stagger = (self.user.id % 8 * 0.4) + random.uniform(0.1, 0.3)
+            await asyncio.sleep(stagger)
+            
+            if killed:
+                await message.channel.send(f"🛑 FORB1D🔥 **{self.user.name}** terminated Custom Msg Spam here.")
+            else:
+                await message.channel.send(f"⚠️ **{self.user.name}** found no active CMS loops running.")
+
+        elif command in ["customgcnc", "cgcnc"]:
+            # Usage: ^cgcnc <text> <delay>
+            if len(parts) < 3:
+                await asyncio.sleep(random.uniform(0.1, 0.5))
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}cgcnc <text> <delay>`")
+
+            # 1. Security Check: Only run this if we are actually in a Group Chat
+            if not isinstance(message.channel, discord.GroupChannel):
+                await asyncio.sleep(random.uniform(0.1, 0.5))
+                return await message.channel.send(f"❌ FORB1D🔥 Error: **{self.user.name}** - This command only works in Group Chats.")
+
+            try:
+                # Extract text and delay
+                base_name = " ".join(parts[1:-1])
+                delay = float(parts[-1])
+                
+                # 🛑 Max limit safety check (GC names cap at 100 chars)
+                # We reserve 10-15 bytes for the " - [emoji]" suffix since rare symbols are heavy
+                if len(base_name) > 85:
+                    base_name = base_name[:85]
+
+                # 🌌 THE ULTIMATE GLITCH POOL: 40+ aggressive, rare, and chaotic symbols
+                emojis = [
+                    "☣️", "☢️", "⚠️", "🛑", "⛔", "🚫", "💢", "🩸", 
+                    "🪓", "🔪", "🗡️", "⚔️", "💣", "🧨", "🔫", "🏴‍☠️", 
+                    "👻", "👽", "👾", "🤖", "👺", "👹", "👁️", "🧠", 
+                    "🕸️", "🕷️", "🦂", "🐍", "🌑", "🌪️", "☄️", "💥", 
+                    "🧿", "🔮", "🎭", "🃏", "🎲", "🎯", "🔌", "⚙️", "⛓️"
+                ]
+
+                async def cgcnc_loop():
+                    current_swarm_size = max(1, len(ACTIVE_SWARM))
+                    
+                    try:
+                        my_math_id = ACTIVE_SWARM.index(self.user.id)
+                    except ValueError:
+                        my_math_id = 0
+                        
+                    # Stagger the swarm natively
+                    micro_stagger = my_math_id * (delay / current_swarm_size)
+                    await asyncio.sleep(micro_stagger)
+                    
+                    # Fetch random module safely to avoid scope traps
+                    _g_random = globals().get('random')
+                    
+                    while True:
+                        try:
+                            # 200 IQ Bypass: Pick a totally different rare emoji every cycle
+                            chosen_emoji = _g_random.choice(emojis)
+                            current_name = f"{base_name} - {chosen_emoji}"
+                            
+                            await message.channel.edit(name=current_name)
+                            await asyncio.sleep(delay) 
+                            
+                        except discord.HTTPException as e:
+                            if e.status == 429:
+                                wait = float(e.response.headers.get("Retry-After", 1.0))
+                                await asyncio.sleep(wait + 0.05)
+                            else:
+                                await asyncio.sleep(0.5)
+
+                task = asyncio.create_task(cgcnc_loop(), name=f"cgcnc_{message.channel.id}")
+                
+                if message.channel.id not in gcnc_tasks:
+                    gcnc_tasks[message.channel.id] = []
+                gcnc_tasks[message.channel.id].append(task)
+                
+                await message.channel.send(f"✅ FORB1D🔥 **{self.user.name}** CUSTOM GCNC ENGAGED. Delay: `{delay}s` | Text: `{base_name} - [Glitch]`")
+            
+            except ValueError:
+                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a number (e.g. 1.5).")
+            except Exception as e:
+                await message.channel.send(f"❌ **{self.user.name}** Command Error: {e}")
+
+        elif command in ["uncustomgcnc", "uncgcnc"]:
+            killed = False
+            for task in asyncio.all_tasks():
+                if task.get_name() == f"cgcnc_{message.channel.id}":
+                    task.cancel()
+                    killed = True
+            
+            jitter = random.uniform(0.1, 0.6)
+            await asyncio.sleep(jitter)
+            
+            if killed:
+                await message.channel.send(f"🛑 FORB1D🔥 **{self.user.name}** terminated Custom GC Flasher here.")
+            else:
+                await message.channel.send(f"⚠️ **{self.user.name}** found no active Custom GC Flasher running here.")
+
+        elif command == "blacklist":
+            # 🛑 SECURITY: Restrict to main owner
+            if message.author.id != MAIN_OWNER:
+                return await message.channel.send(f"❌ **{self.user.name}** Access Denied.")
+            
+            # Initialize global set if missing
+            if "BLACKLISTED_USERS" not in globals():
+                globals()["BLACKLISTED_USERS"] = set()
+            
+            if not message.mentions:
+                # Force global mode to ON
+                globals()["GLOBAL_BLACKLIST_MODE"] = True
+                
+                # LEADER ELECTION: Only the primary bot sends the confirmation
+                if ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
+                    await message.channel.send(f"🛡️ FORB1D🔥 Global Blacklist Mode: `ON 🔴 (Randos silently ignored)`")
+            else:
+                # Blacklist specific users
+                added = []
+                for target in message.mentions:
+                    # Prevent blacklisting yourself or granted users
+                    if target.id != MAIN_OWNER and target.id not in AUTHORIZED_USERS:
+                        globals()["BLACKLISTED_USERS"].add(target.id)
+                        if target.name not in added:
+                            added.append(target.name)
+                
+                if added and ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
+                    await message.channel.send(f"🚫 FORB1D🔥 blacklisted: `{', '.join(added)}`. They will be silently ignored.")
+
+        elif command == "unblacklist":
+            # 🛑 SECURITY: Restrict to main owner
+            if message.author.id != MAIN_OWNER:
+                return
+            
+            if "BLACKLISTED_USERS" not in globals():
+                globals()["BLACKLISTED_USERS"] = set()
+            
+            if not message.mentions:
+                # Force global mode to OFF and wipe the list
+                globals()["GLOBAL_BLACKLIST_MODE"] = False
+                count = len(globals()["BLACKLISTED_USERS"])
+                globals()["BLACKLISTED_USERS"].clear()
+                
+                if ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
+                    await message.channel.send(f"✅ FORB1D🔥 Global Blacklist Mode: `OFF 🟢` | Cleared {count} targeted users.")
+            else:
+                removed = []
+                for target in message.mentions:
+                    if target.id in globals()["BLACKLISTED_USERS"]:
+                        globals()["BLACKLISTED_USERS"].remove(target.id)
+                        if target.name not in removed:
+                            removed.append(target.name)
+                            
+                if removed and ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
+                    await message.channel.send(f"✅ FORB1D🔥 removed from blacklist: `{', '.join(removed)}`")
+
+        elif command == "antiratelimit":
+            # Usage: ^antiratelimit on OR ^antiratelimit off
+            
+            # Initialize the original socket reference if it doesn't exist yet
+            if not hasattr(self, "_original_request"):
+                self._original_request = self.raw_session._request
+
+            if len(parts) < 2:
+                state = "ACTIVE 🟢 (TCP Bottleneck Engaged)" if getattr(self, "_gov_active", False) else "DISABLED 🔴 (Raw Speed)"
+                return await message.channel.send(f"🛡️ **{self.user.name}** Rate-Limit Governor is currently: `{state}`")
+
+            mode = parts[1].lower()
+            
+            if mode == "on":
+                self._gov_active = True
+                if not getattr(self, "_gov_patched", False):
+                    
+                    # 1. Create a Global Swarm Semaphore (Invisible variable stored in C-memory)
+                    if "SWARM_GOV_SEM" not in globals():
+                        globals()["SWARM_GOV_SEM"] = asyncio.Semaphore(4) # Locks the entire script to max 4 concurrent connections
+                        
+                    # 2. The Interceptor: Wraps the core aiohttp request method
+                    async def throttled_request(*args, **kwargs):
+                        async with globals()["SWARM_GOV_SEM"]:
+                            # 0.12s micro-delay keeps the output lightning fast but mathematically prevents 429 floods
+                            await asyncio.sleep(0.12)
+                            return await self._original_request(*args, **kwargs)
+                            
+                    # 3. Inject the interceptor directly into the live HTTP session
+                    self.raw_session._request = throttled_request
+                    self._gov_patched = True
+                    
+                await message.channel.send(f"🛡️ FORB1D🔥 **{self.user.name}** engaged **TCP Governor**. All running threads are now slip-streamed.")
+                
+            elif mode == "off":
+                self._gov_active = False
+                if getattr(self, "_gov_patched", False):
+                    # Rip out the interceptor and restore raw socket speed instantly
+                    self.raw_session._request = self._original_request
+                    self._gov_patched = False
+                    
+                await message.channel.send(f"⚠️ FORB1D🔥 **{self.user.name}** disengaged Governor. Max socket concurrency restored (High Ban Risk!).")
+
+        elif command == "shutdown" or command == "kill":
+            # 🛑 SECURITY: Restrict to your main owner account
+            if message.author.id != MAIN_OWNER:
+                return await message.channel.send(f"❌ **{self.user.name}** Access Denied: Only the main owner can shut down the network.")
+            
+            await message.channel.send(f"💀 **{self.user.name}** shutting down. Script execution halted.")
+            
+            # 1. Log out of Discord natively (drops the green dot, kills websocket)
+            await self.close()
+            
+            # 2. Linux Kernel Freeze: Stops script execution instantly with 0% CPU
+            import os
+            import signal
+            os.kill(os.getpid(), signal.SIGSTOP)
+            
 
         elif command == "quest" or command == "runquest":
             args_lower = [p.lower() for p in parts]
@@ -889,83 +2240,101 @@ class ForbidToken(discord.Client):
             
             if len(parts) > 1:
                 try:
-                    # Attempt to parse the very last word as a number (the delay)
                     delay = float(parts[-1])
+                    # PROTECT THE NODE: Hard-cap at 5.0s minimum so Discord doesn't gateway-kick the bot
+                    if delay < 5.0:
+                        delay = 5.0
                     
-                    # PROTECT THE NODE: Hard-cap at 5.0s minimum so Discord doesn't API ban the bot
-                    if delay < 1.0:
-                        delay = 1.0
-                    
-                    # Join everything before the delay as the actual text
                     if len(parts) > 2:
                         base_text = " ".join(parts[1:-1])
                 except ValueError:
-                    # If the last word isn't a number, they didn't provide a delay. Treat it all as text.
                     base_text = " ".join(parts[1:])
             
+            # 🛑 1. Kill any existing RGB task first so loops NEVER stack
+            self.stop_rgb_task()
+            
+            # 🟢 2. Lock out both custom stream and default immortal loop
+            self.custom_stream_active = True
             self.rgb_stream_active = True
             
             async def rgb_stream_loop():
                 frames = ["❤️", "🧡", "💛", "💚", "💙", "💜", "🖤"]
                 index = 0
-                while getattr(self, 'rgb_stream_active', False):
-                    try:
-                        current_frame = f"{frames[index]} {base_text} {frames[index]}"
-                        stream_activity = discord.Activity(
-                            type=discord.ActivityType.streaming,
-                            name=current_frame, 
-                            url="https://twitch.tv/forbid"
-                        )
-                        await self.change_presence(activity=stream_activity)
-                        index = (index + 1) % len(frames)
-                        await asyncio.sleep(delay) 
-                    except Exception:
+                try:
+                    while getattr(self, 'rgb_stream_active', False):
+                        try:
+                            current_frame = f"{frames[index]} {base_text} {frames[index]}"
+                            stream_activity = discord.Streaming(
+                                name=current_frame, 
+                                url="https://www.twitch.tv/forb1d"
+                            )
+                            await self.change_presence(activity=stream_activity)
+                            index = (index + 1) % len(frames)
+                        except Exception:
+                            pass
                         await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    pass
 
-            asyncio.create_task(rgb_stream_loop())
+            # Store the task reference on the bot instance so stop_rgb_task() can cancel it
+            self._rgb_task = asyncio.create_task(rgb_stream_loop())
             
-            # 🛑 ZERO-MARGIN EXACT ORIGINAL FORB1D FORMAT 🛑
-            stream_lines = [
-                "```yaml",
-                "🌈 FORB1D // RGB STREAM PROTOCOL 🌈",
-                "=================================",
-                f"[+] Node     : {self.user.name}",
-                f"[+] Payload  : {base_text}",
-                f"[+] Delay    : {delay}s",
-                "[+] Mode     : CYCLING RGB FRAMES",
-                "[!] Status   : STREAM INJECTED",
-                "=================================",
-                "```"
-            ]
-            
-            # INSTANT DROP
-            await message.channel.send("\n".join(stream_lines))
+            stagger = (self.user.id % 8 * 0.8) + random.uniform(0.1, 0.4)
+            await asyncio.sleep(stagger)
 
-        elif command == "unrgbstream":
-            self.rgb_stream_active = False
-            await self.change_presence(activity=None)
+            panel = (
+                f"```yaml\n"
+                f"🌈 FORB1D // RGB STREAM PROTOCOL 🌈\n"
+                f"=================================\n"
+                f"[+] Node     : {self.user.name}\n"
+                f"[+] Payload  : {base_text}\n"
+                f"[+] Delay    : {delay}s\n"
+                f"[+] Mode     : CYCLING RGB FRAMES\n"
+                f"[!] Status   : STREAM INJECTED\n"
+                f"=================================\n"
+                f"```"
+            )
+            await message.channel.send(panel)
+
+
+        
+        elif command == "unrgbstream" or command == "stoprgb":
+            # Cleanly assassinate the RGB task and release the presence locks
+            self.stop_rgb_task()
+            self.custom_stream_active = False
             
-            # 🛑 ZERO-MARGIN EXACT ORIGINAL FORB1D FORMAT 🛑
-            unstream_lines = [
-                "```yaml",
-                "🛑 FORB1D // RGB STREAM PROTOCOL 🛑",
-                "=================================",
-                f"[+] Node     : {self.user.name}",
-                "[+] Mode     : OFFLINE",
-                "[!] Status   : STREAM HALTED",
-                "=================================",
-                "```"
-            ]
-            
-            await message.channel.send("\n".join(unstream_lines))
+            stagger = (self.user.id % 8 * 0.8) + random.uniform(0.1, 0.4)
+            await asyncio.sleep(stagger)
+
+            try:
+                await self.change_presence(activity=None)
+            except Exception:
+                pass
+
+            panel = (
+                f"```yaml\n"
+                f"🛑 FORB1D // RGB STREAM TERMINATED 🛑\n"
+                f"=================================\n"
+                f"[+] Node     : {self.user.name}\n"
+                f"[+] Action   : KILLED RGB TASK\n"
+                f"[!] Status   : DEFAULT LOOP RESUMED\n"
+                f"=================================\n"
+                f"```"
+            )
+            await message.channel.send(panel)
+
 
         elif command == "loud":
-            # Usage: ^loud @user OR ^loud <channel_id>
+            import imageio_ffmpeg
+            
+            if not hasattr(self, '_voice_lock'):
+                self._voice_lock = asyncio.Lock()
+
             parts = message.content.split()
             if len(parts) < 2:
                 return await message.channel.send(f"❌ **{self.user.name}** Usage: `^loud @user` OR `^loud <channel_id>`")
 
-            # 🛑 DOUBLE STRIKE PREVENTION: Kill any active audio loop before launching a new one
+            self.song_active = False
             if getattr(self, 'loud_active', False):
                 self.loud_active = False
                 await asyncio.sleep(0.5)
@@ -974,152 +2343,160 @@ class ForbidToken(discord.Client):
             voice_channel = None
             target_display = "UNKNOWN"
 
-            # 1. DIRECT ID OVERRIDE: Bypass tracking and hard-lock onto a Channel ID
             if target_arg.isdigit():
                 voice_channel = self.get_channel(int(target_arg))
                 target_display = f"<#{target_arg}> (Direct Lock)"
-            
-            # 2. TARGET TRACKING: Hunt down the mentioned user's active VC
             elif message.mentions:
                 target_user = message.mentions[0]
                 target_display = f"<@{target_user.id}>"
-                
                 for guild in self.guilds:
                     member = guild.get_member(target_user.id)
                     if member and member.voice and member.voice.channel:
                         voice_channel = member.voice.channel
                         break
-
                 if not voice_channel and isinstance(message.channel, discord.GroupChannel):
                     if target_user in message.channel.recipients:
                         voice_channel = message.channel
 
             if not voice_channel:
-                return await message.channel.send(f"⚠️ **{self.user.name}** Target Lock Failed: Cannot locate valid Voice Channel.")
-
-            # 3. 🚀 INFILTRATE & PLAY (HIGH-GAIN RTP OVERDRIVE)
-            try:
-                # FORCE WIPE: Kill any ghost connections before joining
-                for existing_vc in self.voice_clients:
-                    try:
-                        await existing_vc.disconnect(force=True)
-                    except Exception:
-                        pass
-                
-                await asyncio.sleep(0.5) # Let the Discord websocket breathe and clear the state
-
-                # Connect using the custom high-priority RTP overdrive protocol class
-                vc = await asyncio.wait_for(voice_channel.connect(cls=ForbidRTPOverdrive), timeout=10.0)
-                self.loud_active = True
-
-                await message.channel.send(
-                    f"⚡ **[ FORB1D AUDIO ASSAULT ENGAGED ]** ⚡\n"
-                    f"> 🔊 Target: {target_display}\n"
-                    f"> 🩸 Loop Status: `MAX-GAIN OVERDRIVE INJECTION`\n"
-                    f"> 💀 Node: **{self.user.name}**"
+                return await message.channel.send(
+                    f"⚠️ **FORB1D // TARGET LOCK FAILED**\n"
+                    f"💀 Cannot locate valid Voice Channel."
                 )
 
-                # 4. 🟢 THE BULLETPROOF SYNCHRONIZED AUDIO LOOP
-                async def immortal_audio_loop():
-                    import time
-                    nonlocal vc
-                    
-                    # 💥 THE TOP 1% FIX: PRE-LOAD THE AUDIO 💥
-                    # We force the bot to do the heavy lifting of reading the MP3 
-                    # and initializing FFmpeg NOW, before the timer hits zero.
-                    try:
-                        preloaded_source = PyAVMemoryAudio("loud.mp3")
-                    except Exception as e:
-                        print(f"[{self.user.name}] Audio preload failed: {e}")
-                        return
-
-                    # Initial Swarm Sync Anchor
-                    target_drop_time = message.created_at.timestamp() + 8.0 
-                    
-                    while True:
-                        now = time.time()
-                        if now >= target_drop_time:
-                            break
-                        
-                        # Throttle based on distance to the drop time
-                        time_left = target_drop_time - now
-                        if time_left > 1.0:
-                            await asyncio.sleep(0.1)
-                        elif time_left > 0.05:
-                            await asyncio.sleep(0.01)
-                        else:
-                            # In the final 50 milliseconds, yield instantly to the event loop
-                            # This keeps the CPU lightning fast for the exact moment of the drop
-                            await asyncio.sleep(0)
-                    
-                    # 🚨 THE SYNCHRONIZED DROP (ZERO DELAY) 🚨
-                    # No logic checks, no file reads. Just pure instant execution.
-                    try:
-                        if vc and vc.is_connected():
-                            vc.play(preloaded_source)
-                    except Exception as e:
-                        pass
-
-                    # --------------------------------------------------
-                    # 🛠️ MAINTENANCE PHASE (Auto-Heal & Infinite Looping)
-                    # --------------------------------------------------
-                    while getattr(self, 'loud_active', False):
+            async with self._voice_lock:
+                try:
+                    for existing_vc in self.voice_clients:
                         try:
-                            # 1. AUTO-HEAL
-                            if not vc or not vc.is_connected():
-                                print(f"⚠️ [{self.user.name}] Voice connection lost. Re-establishing link...", flush=True)
-                                try:
-                                    vc = await asyncio.wait_for(voice_channel.connect(cls=ForbidRTPOverdrive), timeout=15.0)
-                                    await asyncio.sleep(2.0) # Warmup delay
-                                except Exception:
-                                    await asyncio.sleep(5.0)
-                                    continue
-                            
-                            # 2. CONTINUOUS LOOPING
-                            # Once the preloaded track finishes, we load and play the next one normally
-                            if not vc.is_playing():
-                                next_source = PyAVMemoryAudio("loud.mp3")
-                                vc.play(next_source)
+                            if existing_vc.is_playing():
+                                existing_vc.stop()
+                            await existing_vc.disconnect(force=True)
+                        except Exception:
+                            pass
 
-                            # 3. PLAYBACK MONITOR
-                            while vc.is_playing() and getattr(self, 'loud_active', False) and vc and vc.is_connected():
-                                await asyncio.sleep(0.5)
+                    await asyncio.sleep(1.0)
 
-                            await asyncio.sleep(0.1)
+                    if isinstance(voice_channel, discord.GroupChannel):
+                        vc = await asyncio.wait_for(voice_channel.connect(), timeout=10.0)
+                    else:
+                        vc = await asyncio.wait_for(
+                            voice_channel.connect(self_mute=False, self_deaf=True),
+                            timeout=10.0,
+                        )
+                    self.loud_active = True
 
+                    await message.channel.send(
+                        f"⚡ **FORB1D // ASSAULT ENGAGED**\n"
+                        f"🔊 Target: {target_display}\n"
+                        f"🩸 `MAX-GAIN OVERDRIVE`\n"
+                        f"💀 Node: **{self.user.name}**"
+                    )
+
+                    LOUD_FILTER = "-af equalizer=f=80:width_type=o:width=2:g=6,equalizer=f=3000:width_type=o:width=2:g=8,acompressor=threshold=-24dB:ratio=8:attack=2:release=30:makeup=16,alimiter=limit=0.98:attack=2:release=20:level=disabled,aresample=48000"
+
+                    async def immortal_audio_loop():
+                        import time
+                        nonlocal vc
+
+                        try:
+                            preloaded_source = discord.FFmpegOpusAudio(
+                                "loud.mp3",
+                                executable=imageio_ffmpeg.get_ffmpeg_exe(),
+                                bitrate=320,
+                                options=LOUD_FILTER,
+                            )
                         except Exception as e:
-                            print(f"Audio Loop Error: {e}", flush=True)
-                            await asyncio.sleep(2.0)
-                            
-                asyncio.create_task(immortal_audio_loop())
+                            print(f"[LOUD] preload failed: {e}", flush=True)
+                            return
 
-            except asyncio.TimeoutError:
-                await message.channel.send(f"❌ **{self.user.name}** Voice connection timed out.")
-            except Exception as e:
-                await message.channel.send(f"❌ Voice Infiltration Error for **{self.user.name}**: {e}")
+                        target_drop_time = message.created_at.timestamp() + 8.0
+
+                        while True:
+                            now = time.time()
+                            if now >= target_drop_time:
+                                break
+                            time_left = target_drop_time - now
+                            if time_left > 1.0:
+                                await asyncio.sleep(0.1)
+                            elif time_left > 0.05:
+                                await asyncio.sleep(0.01)
+                            else:
+                                await asyncio.sleep(0)
+
+                        try:
+                            if vc and vc.is_connected():
+                                vc.play(preloaded_source)
+                                print(f"[LOUD] play spawned at {time.time():.1f}", flush=True)
+                            else:
+                                print(f"[LOUD] drop fired but vc disconnected", flush=True)
+                        except Exception as e:
+                            print(f"[LOUD] play failed: {e}", flush=True)
+
+                        while getattr(self, 'loud_active', False):
+                            try:
+                                if not vc or not vc.is_connected():
+                                    try:
+                                        if isinstance(voice_channel, discord.GroupChannel):
+                                            vc = await asyncio.wait_for(voice_channel.connect(), timeout=15.0)
+                                        else:
+                                            vc = await asyncio.wait_for(
+                                                voice_channel.connect(self_mute=False, self_deaf=True),
+                                                timeout=15.0,
+                                            )
+                                        await asyncio.sleep(2.0)
+                                    except Exception:
+                                        await asyncio.sleep(5.0)
+                                        continue
+
+                                if not vc.is_playing():
+                                    next_source = discord.FFmpegOpusAudio(
+                                        "loud.mp3",
+                                        executable=imageio_ffmpeg.get_ffmpeg_exe(),
+                                        bitrate=320,
+                                        options=LOUD_FILTER,
+                                    )
+                                    vc.play(next_source)
+
+                                while vc.is_playing() and getattr(self, 'loud_active', False) and vc and vc.is_connected():
+                                    await asyncio.sleep(0.5)
+
+                                await asyncio.sleep(0.1)
+
+                            except Exception:
+                                await asyncio.sleep(2.0)
+
+                    asyncio.create_task(immortal_audio_loop())
+
+                except asyncio.TimeoutError:
+                    await message.channel.send(f"❌ **{self.user.name}** Voice connection timed out.")
+                except Exception as e:
+                    await message.channel.send(f"❌ Voice Infiltration Error for **{self.user.name}**: {e}")
 
         elif command == "unloud":
-            # Usage: ^unloud
-            try:
-                self.loud_active = False
-                disconnected = False
+            self.loud_active = False
+            self.song_active = False
 
-                for vc in self.voice_clients:
+            disconnected = False
+            for vc in list(self.voice_clients):
+                try:
+                    if vc.is_playing():
+                        vc.stop()
                     if vc.is_connected():
                         await vc.disconnect()
                         disconnected = True
+                except Exception:
+                    pass
 
-                if disconnected:
-                    await message.channel.send(
-                        f"🛑 **[ FORB1D AUDIO ASSAULT TERMINATED ]** 🛑\n"
-                        f"> 💤 Status: `VOICE SOCKET SEVERED`\n"
-                        f"> 💀 Node: **{self.user.name}**"
-                    )
-                else:
-                    await message.channel.send(f"⚠️ **{self.user.name}** is not currently connected to any Voice Channels.")
-
-            except Exception as e:
-                await message.channel.send(f"❌ Killswitch Error: {e}")
+            if disconnected:
+                await message.channel.send(
+                    f"🛑 **FORB1D // ASSAULT TERMINATED**\n"
+                    f"💤 `VOICE SOCKET SEVERED`\n"
+                    f"💀 Node: **{self.user.name}**"
+                )
+            else:
+                await message.channel.send(
+                    f"⚠️ **{self.user.name}** is not currently connected to any Voice Channels."
+                )
 
         
 
@@ -1737,7 +3114,7 @@ class ForbidToken(discord.Client):
             
             if self.user.id % 8 == 0 or self.user.id % 8 == 1: 
                 await message.channel.send(f"✅ FORB1D🔥 **Hyper-Speed Global GCNC** engaged by **{self.user.name}** across all its GCs: `{base_name}`")
-
+                
         elif command == "ungcncall":
             killed_count = 0
             
@@ -3080,78 +4457,226 @@ class ForbidToken(discord.Client):
                 await message.channel.leave()
                 
         elif command == "stream":
-            # Usage: ^stream <Text> (Turns it on) | ^stream stop (Turns it off)
+            # Usage: ^stream <Text> | ^stream stop
             if len(parts) < 2:
                 await asyncio.sleep(self.user.id % 8 * 1.0)
                 return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}stream <text>` or `{PREFIX}stream stop`")
 
             stream_text = " ".join(parts[1:])
-            
-            # STAGGER MATH: So all bots don't hit the Discord presence API at the exact same millisecond
             stagger = (self.user.id % 8 * 1.0) + random.uniform(0.1, 0.5)
             await asyncio.sleep(stagger)
 
+            # 🛑 Kill any running RGB loop first so it never clashes
+            self.stop_rgb_task()
+
             try:
                 if stream_text.lower() == "stop":
-                    # 🟢 Resume default immortal background loop
                     self.custom_stream_active = False
-                    
-                    # Clear the rich presence (turns off the streaming status)
                     await self.change_presence(activity=None)
                     
-                    await asyncio.sleep(0.5)
-                    await message.channel.send(f"🛑 FORB1D🔥 **{self.user.name}** stopped streaming. Default loop resumed.")
+                    panel = (
+                        f"```yaml\n"
+                        f"🟣 FORB1D // STREAM CONTROLLER 🟣\n"
+                        f"=================================\n"
+                        f"[+] Node     : {self.user.name}\n"
+                        f"[+] Action   : TERMINATE STREAM\n"
+                        f"[!] Status   : DEFAULT LOOP RESUMED\n"
+                        f"=================================\n"
+                        f"```"
+                    )
+                    await message.channel.send(panel)
                 else:
-                    # 🟢 Pause default immortal loop so it won't overwrite your custom stream
                     self.custom_stream_active = True
-                    
-                    # Discord requires a Twitch or YT link for the purple stream icon to appear
                     twitch_url = "https://www.twitch.tv/forb1d"
-                    
-                    # Lock in the Streaming status
                     activity = discord.Streaming(name=stream_text, url=twitch_url)
                     await self.change_presence(activity=activity)
                     
-                    await asyncio.sleep(0.5)
-                    await message.channel.send(f"🟣 FORB1D🔥 **{self.user.name}** is now streaming: `{stream_text}`")
+                    panel = (
+                        f"```yaml\n"
+                        f"🟣 FORB1D // STREAM CONTROLLER 🟣\n"
+                        f"=================================\n"
+                        f"[+] Node     : {self.user.name}\n"
+                        f"[+] Payload  : {stream_text}\n"
+                        f"[+] Vector   : TWITCH OVERRIDE\n"
+                        f"[!] Status   : LIVE STREAM LOCKED\n"
+                        f"=================================\n"
+                        f"```"
+                    )
+                    await message.channel.send(panel)
                     
             except Exception as e:
                 await message.channel.send(f"❌ **{self.user.name}** Failed to update status: {e}")
 
         elif command == "presence":
-            # Usage: !presence <play/listen/watch> <text>
-            if len(parts) < 3:
-                await asyncio.sleep(self.user.id % 8 * 1.0)
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `!presence <play/listen/watch> <text>`")
+            import json
+            import time
 
-            activity_type = parts[1].lower()
-            presence_text = " ".join(parts[2:])
-
-            # STAGGER MATH: Perfect 1-second intervals so the API doesn't flag the sudden mass-update
-            stagger = (self.user.id % 8 * 1.0) + random.uniform(0.1, 0.5)
+            stagger = (self.user.id % 8 * 0.8) + random.uniform(0.1, 0.4)
             await asyncio.sleep(stagger)
 
-            try:
-                if activity_type == "play":
-                    act = discord.Game(name=presence_text)
-                    msg = f"🎮 FORB1D🔥 **{self.user.name}** is playing: `{presence_text}`"
-                elif activity_type == "listen":
-                    act = discord.Activity(type=discord.ActivityType.listening, name=presence_text)
-                    msg = f"🎧 FORB1D🔥 **{self.user.name}** is listening to: `{presence_text}`"
-                elif activity_type == "watch":
-                    act = discord.Activity(type=discord.ActivityType.watching, name=presence_text)
-                    msg = f"📺 FORB1D🔥 **{self.user.name}** is watching: `{presence_text}`"
-                else:
-                    return await message.channel.send(f"❌ **{self.user.name}** Invalid mode! Use play, listen, or watch.")
+            # 📋 1. BEGINNER-FRIENDLY MENU (If typed with no arguments)
+            if len(parts) < 2:
+                help_panel = (
+                    f"```yaml\n"
+                    f"🎭 FORB1D // PRESENCE CONTROL MENU 🎭\n"
+                    f"=======================================\n"
+                    f"[1] Rich RPC : {PREFIX}presence gamebox <text> [gif_link]\n"
+                    f"[2] Console  : {PREFIX}presence <xbox/ps5> <game_name>\n"
+                    f"[3] Activity : {PREFIX}presence <play/listen/watch/compete> <text>\n"
+                    f"[4] Status   : {PREFIX}presence <dnd/idle/online/invisible> <text>\n"
+                    f"[5] Reset    : {PREFIX}presence stop\n"
+                    f"---------------------------------------\n"
+                    f"💡 Tip: Use '|' in text for 2 lines! (Ex: FORB1D | TOP 1%)\n"
+                    f"=======================================\n"
+                    f"```"
+                )
+                return await message.channel.send(help_panel)
 
-                # Lock in the new status
-                await self.change_presence(activity=act)
-                
-                await asyncio.sleep(0.5)
-                await message.channel.send(msg)
+            mode = parts[1].lower()
+
+            # 🛑 Always stop RGB loop first so nothing clashes
+            self.stop_rgb_task()
+
+            # 🛑 2. STOP / RESET MODE
+            if mode == "stop":
+                self.custom_stream_active = False
+                await self.change_presence(status=discord.Status.online, activity=None)
+                return await message.channel.send(f"🛑 **{self.user.name}** presence reset. Default loop resumed.")
+
+            # Default text if user only typed the mode (e.g., "^presence dnd" or "^presence gamebox")
+            raw_args = parts[2:] if len(parts) > 2 else ["FORB1D // OPS"]
+            self.custom_stream_active = True
+
+            try:
+                # 🕹️ 3. RICH PRESENCE MODES (gamebox, xbox, ps5)
+                if mode in ("gamebox", "xbox", "ps5"):
+                    if raw_args[-1].startswith(("http://", "https://")):
+                        gif_url = raw_args[-1].strip("<>")
+                        full_text = " ".join(raw_args[:-1]) if len(raw_args) > 1 else "FORB1D // OPS"
+                    else:
+                        gif_url = None
+                        full_text = " ".join(raw_args)
+
+                    # Support "Title | Subtitle" with '|'
+                    if "|" in full_text:
+                        main_title, sub_state = [x.strip() for x in full_text.split("|", 1)]
+                    else:
+                        main_title, sub_state = full_text, "FORB1D // NETWORK"
+
+                    rpc_app_id = "363445589247131668"
+                    av_url = str(self.user.display_avatar.url).split("?")[0]
+                    mp_avatar = "mp:" + av_url.split("discordapp.com/")[1] if "discordapp.com/" in av_url else None
+                    large_asset = mp_avatar
+                    asset_tag = "AVATAR RPC"
+
+                    # Grab GIF from Discord Embed Proxy if a link was given
+                    if gif_url:
+                        try:
+                            await asyncio.sleep(0.7)
+                            fresh = await message.channel.fetch_message(message.id)
+                            target = gif_url
+                            if fresh.embeds:
+                                e = fresh.embeds[0]
+                                target = str(
+                                    (e.thumbnail and e.thumbnail.proxy_url)
+                                    or (e.image and e.image.proxy_url)
+                                    or (e.video and e.video.url)
+                                    or gif_url
+                                )
+                            if "/external/" in target:
+                                ext = target.split("/external/")[1].split("?")[0]
+                                if "tenor.com" in ext and ext.endswith(".mp4"):
+                                    ext = ext[:-4] + ".gif"
+                                large_asset = f"mp:external/{ext}"
+                                asset_tag = "ANIMATED GIF"
+                            elif "discordapp." in target:
+                                large_asset = "mp:" + target.split("discordapp.")[1].split("/", 1)[1].split("?")[0]
+                                asset_tag = "DISCORD GIF"
+                        except Exception:
+                            pass
+
+                    assets = {"large_text": f"NODE // {self.user.name}", "small_text": "VERIFIED"}
+                    if large_asset:
+                        assets["large_image"] = large_asset
+                    if mp_avatar:
+                        assets["small_image"] = mp_avatar
+
+                    act_data = {
+                        "name": main_title,
+                        "type": 0,
+                        "application_id": rpc_app_id,
+                        "details": f"⚡ Node: {self.user.name}",
+                        "state": sub_state,
+                        "timestamps": {"start": int(time.time() * 1000)},
+                        "assets": assets,
+                        "buttons": ["FORB1D NETWORK", "SYSTEM OPS"],
+                        "metadata": {
+                            "button_urls": [
+                                "https://www.guns.lol/forbiddenway",
+                                "https://forb1dd.netlify.app/"
+                            ]
+                        }
+                    }
+                    if mode in ("xbox", "ps5"):
+                        act_data["platform"] = mode
+                        asset_tag = f"CONSOLE ({mode.upper()})"
+
+                    payload = {
+                        "op": 3,
+                        "d": {
+                            "since": int(time.time() * 1000),
+                            "activities": [act_data],
+                            "status": "online",
+                            "afk": False
+                        }
+                    }
+                    await self.ws.send_as_json(payload)
+                    mode_label = f"{mode.upper()} [{asset_tag}]"
+                    display_text = main_title
+
+                # 🎭 4. CLEAN ACTIVITY & STATUS MODES (play, listen, watch, compete, dnd, idle, online, invisible)
+                else:
+                    display_text = " ".join(raw_args)
+                    status_Lookup = {
+                        "dnd": discord.Status.dnd,
+                        "idle": discord.Status.idle,
+                        "invisible": discord.Status.invisible,
+                        "online": discord.Status.online
+                    }
+                    chosen_status = status_Lookup.get(mode, discord.Status.online)
+
+                    if mode in ("play", "dnd", "idle", "online", "invisible"):
+                        act = discord.Game(name=display_text)
+                    elif mode == "listen":
+                        act = discord.Activity(type=discord.ActivityType.listening, name=display_text)
+                    elif mode == "watch":
+                        act = discord.Activity(type=discord.ActivityType.watching, name=display_text)
+                    elif mode == "compete":
+                        act = discord.Activity(type=discord.ActivityType.competing, name=display_text)
+                    else:
+                        return await message.channel.send(
+                            f"❌ **{self.user.name}** Unknown mode `{mode}`! Type `{PREFIX}presence` to see the menu."
+                        )
+
+                    await self.change_presence(status=chosen_status, activity=act)
+                    mode_label = mode.upper()
+
+                # ⚡ 5. CLEAN CYBERPUNK CONFIRMATION PANEL
+                panel = (
+                    f"```yaml\n"
+                    f"🎭 FORB1D // PRESENCE ENGINE 🎭\n"
+                    f"=================================\n"
+                    f"[+] Node     : {self.user.name}\n"
+                    f"[+] Mode     : {mode_label}\n"
+                    f"[+] Payload  : {display_text}\n"
+                    f"[!] Status   : LOCKED & ACTIVE\n"
+                    f"=================================\n"
+                    f"```"
+                )
+                await message.channel.send(panel)
 
             except Exception as e:
-                await message.channel.send(f"❌ **{self.user.name}** Failed to update presence: {e}")
+                await message.channel.send(f"❌ **{self.user.name}** Presence error: {e}")
 
         elif command == "help":
             # STAGGER MATH: All 8 bots respond, staggered by 1 second so Discord doesn't block them!
@@ -3192,6 +4717,8 @@ class ForbidToken(discord.Client):
 > ^gccreate @bot @user  (GC Creation)
 > ^ungccreate           (Stop Creation)
 > ^gcremoveall @users   (Remove From ALL)
+> ^cgcnc <txt> <delay>  (Custom Name)
+> ^uncgcnc              (Stop Name)
 
 ======================================
 ⚡ Powered by FORB1D🔥 Network ⚡
@@ -3216,6 +4743,8 @@ class ForbidToken(discord.Client):
 > ^unspam               (Stop All Spam)
 > ^slide @u1 @u2        (Auto Roaster)
 > ^unslide @u1 @u2      (Precise Remove)
+> ^cms <txt> <delay>    (Custom Spam)
+> ^uncms                (Stop CMS)
 
 [ 🎭 FLEX & PRESENCE OPS ]
 > ^grant @user          (Grant Access)
@@ -3230,6 +4759,19 @@ class ForbidToken(discord.Client):
 > ^say @bot <text>      (Bot Speak)
 > ^quest all            (Swarm Autoplay)
 > ^quest @bot           (Precision Quest)
+> ^unquest @bot         (Stop Quests)
+> ^shutdown             (Kill Switch)
+> ^antiratelimit on/off (Rate Limit)
+> ^blacklist            (Mute All)
+> ^blacklist @user      (Mute User)
+> ^unblacklist          (Unmute All)
+> ^unblacklist @user    (Unmute User)
+> ^play                 (Boot Arcade)
+> ^unplay               (Stop Arcade)
+> ^lock                 (Lock Swarm)
+> ^unlock               (Unlock Swarm)
+> ^song @user <music>   (Play Songs)
+> ^unsong               (Stop Songs)
 
 ======================================
 ⚡ Powered by FORB1D🔥 Network ⚡
