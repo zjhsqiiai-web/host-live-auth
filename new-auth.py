@@ -139,7 +139,7 @@ GLOBAL_BLACKLIST_MODE = False
 
 # 2. Extract configuration constants
 PREFIX = "^"
-MAIN_OWNER = 1546550017806835774
+MAIN_OWNER = 1412282165370294372
 AUTHORIZED_USERS = []
 # ⚡ FAST BOOT TOGGLE: 
 # Set to TRUE for instant local testing (1s delay).
